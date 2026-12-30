@@ -14,6 +14,7 @@ except (OSError, ValueError):
     pass
 PIN = cfg["pin"]
 packets, drops = 0, 0
+levels = {"mic": 0, "speaker": 0}
 
 def save():
     with open(CFG, "w") as f:
@@ -42,6 +43,9 @@ def receive():
             data, addr = sock.recvfrom(4096)
         except OSError:          # Windows raises this if the phone app closes
             continue
+        if data == b"PAFIND":    # phone is searching for this PC
+            sock.sendto(b"PAHERE", addr)
+            continue
         if not data.startswith(HEADER):
             continue
         phone, last_seen = addr, time.time()
@@ -64,7 +68,9 @@ def speaker_stream():
     def cb(data, frames, t, status):
         if phone and spk_on.is_set() and time.time() - last_seen < 2:
             x = np.frombuffer(data, np.int16).reshape(-1, ch)[:, :2].mean(axis=1)
-            out = gain(resample(x, rate, RATE), cfg["speaker"]).tobytes()
+            y = gain(resample(x, rate, RATE), cfg["speaker"])
+            levels["speaker"] = max(levels["speaker"], int(np.abs(y.astype(np.int32)).max(initial=0)))
+            out = y.tobytes()
             for i in range(0, len(out), CHUNK * 2):
                 sock.sendto(out[i:i + CHUNK * 2], phone)
         return (None, pyaudio.paContinue)
@@ -91,6 +97,7 @@ def mic_stream():
                 raw, primed = bytes(need), False
         x = resample(np.frombuffer(raw, np.int16), RATE, rate)
         x = gain(np.resize(x, frames), cfg["mic"])
+        levels["mic"] = max(levels["mic"], int(np.abs(x.astype(np.int32)).max(initial=0)))
         return (np.repeat(x, ch).tobytes(), pyaudio.paContinue)
     return pa.open(format=pyaudio.paInt16, channels=ch, rate=rate, output=True,
                    output_device_index=d["index"], frames_per_buffer=rate // 100,
@@ -134,6 +141,21 @@ def copy_ip():
 
 for label, action in (("Save settings", save), ("Reset defaults", reset), ("Copy IP", copy_ip)):
     tk.Button(root, text=label, width=20, command=action).pack(pady=2)
+tk.Button(root, text="Quit PhoneAudio", width=20, command=root.destroy).pack(pady=2)
+meters = {}
+for key, label in (("mic", "Mic level"), ("speaker", "Speaker level")):
+    tk.Label(root, text=label).pack()
+    c = tk.Canvas(root, width=300, height=12, bg="#222222", highlightthickness=0)
+    c.pack()
+    meters[key] = (c, c.create_rectangle(0, 0, 0, 12, fill="#33cc66", width=0))
+
+def draw():
+    for key, (c, bar) in meters.items():
+        c.coords(bar, 0, 0, 300 * min(1, levels[key] / 32768) ** 0.5, 12)
+        levels[key] = levels[key] * 7 // 10
+    root.after(80, draw)
+
+draw()
 status = tk.Label(root)
 status.pack(pady=10)
 speaker = speaker_stream()

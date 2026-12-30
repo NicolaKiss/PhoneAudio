@@ -36,6 +36,17 @@ private const val CHUNK = 480   // bytes: 5 ms mono 16-bit
 @Volatile private var running = false
 @Volatile private var btMic = false
 
+@Volatile private var micLevel = 0
+@Volatile private var spkLevel = 0
+
+// loudest sample in 16-bit audio, as 0..100 (square root so quiet sound still shows)
+private fun level(b: ByteArray, from: Int, count: Int): Int {
+    var peak = 0
+    for (i in from until from + count - 1 step 2)
+        peak = maxOf(peak, Math.abs((b[i].toInt() and 255) or (b[i + 1].toInt() shl 8)))
+    return (Math.sqrt(peak / 32768.0) * 100).toInt()
+}
+
 class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
 
@@ -78,8 +89,26 @@ class MainActivity : Activity() {
                 button.text = "Disconnect"
             }
         }
-        box.addView(TextView(this).apply { text = "PhoneAudio v5" })
-        listOf(ip, pin, button).forEach { box.addView(it) }
+        box.addView(TextView(this).apply { text = "PhoneAudio v6" })
+        val find = Button(this).apply { text = "Find my PC" }
+        find.setOnClickListener { findPc(ip, find) }
+        listOf(ip, find, pin, button).forEach { box.addView(it) }
+        box.addView(Button(this).apply { text = "STOP AND EXIT APP"
+            setOnClickListener { startService(Intent(this@MainActivity, AudioService::class.java).setAction("exit")) } })
+        fun meter(label: String): ProgressBar {
+            box.addView(TextView(this).apply { text = label })
+            return ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).also { it.max = 100; box.addView(it) }
+        }
+        val micBar = meter("Mic level")
+        val spkBar = meter("Speaker level")
+        micBar.post(object : Runnable {
+            override fun run() {
+                micBar.progress = if (running && micOn) micLevel else 0
+                spkBar.progress = if (running && spkOn) spkLevel else 0
+                spkLevel = spkLevel * 7 / 10
+                micBar.postDelayed(this, 80)
+            }
+        })
         box.addView(Button(this).apply { text = "Allow background running"
             setOnClickListener { allowBackground() } })
         box.addView(Button(this).apply { text = "Notification settings"
@@ -122,6 +151,39 @@ class MainActivity : Activity() {
         setContentView(ScrollView(this).apply { addView(box) })
     }
 
+    // asks every device on the Wi-Fi; the PC app answers and we read its address
+    private fun findPc(ip: EditText, button: Button) {
+        button.isEnabled = false; button.text = "Searching..."
+        thread {
+            var found: String? = null
+            try {
+                DatagramSocket().use { s ->
+                    s.broadcast = true
+                    s.soTimeout = 700
+                    val targets = NetworkInterface.getNetworkInterfaces().toList()
+                        .filter { it.isUp && !it.isLoopback }
+                        .flatMap { it.interfaceAddresses }.mapNotNull { it.broadcast } +
+                        InetAddress.getByName("255.255.255.255")
+                    val ask = "PAFIND".toByteArray()
+                    var tries = 0
+                    while (found == null && tries++ < 3) {
+                        targets.forEach { runCatching { s.send(DatagramPacket(ask, ask.size, it, PORT)) } }
+                        runCatching {
+                            val reply = DatagramPacket(ByteArray(64), 64)
+                            s.receive(reply)
+                            if (String(reply.data, 0, reply.length).startsWith("PAHERE")) found = reply.address.hostAddress
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+            runOnUiThread {
+                button.isEnabled = true; button.text = "Find my PC"
+                if (found != null) ip.setText(found)
+                Toast.makeText(this, if (found != null) "PC found" else "No PC found. Is it running?", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     @android.annotation.SuppressLint("BatteryLife")
     private fun allowBackground() {
         val power = getSystemService(POWER_SERVICE) as PowerManager
@@ -142,16 +204,28 @@ class AudioService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "exit") { exitApp(); return START_NOT_STICKY }
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("run", "PhoneAudio", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val note = Notification.Builder(this, "run").setContentTitle("PhoneAudio is running")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentIntent(open).setOngoing(true)
+        note.addAction(Notification.Action.Builder(null, "Stop and exit", PendingIntent.getService(
+            this, 1, Intent(this, AudioService::class.java).setAction("exit"), PendingIntent.FLAG_IMMUTABLE)).build())
         if (Build.VERSION.SDK_INT >= 31) note.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         startForeground(1, note.build())
         val host = intent?.getStringExtra("host")
         if (host == null) stopSelf() else { stop(); start(host, intent.getIntExtra("pin", 0)) }
-        return START_REDELIVER_INTENT
+        return START_NOT_STICKY
+    }
+
+    // stops audio, removes the notification and the recent-apps entry, then ends the process
+    private fun exitApp() {
+        stop()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        getSystemService(ActivityManager::class.java).appTasks.forEach { it.finishAndRemoveTask() }
+        Handler(mainLooper).postDelayed({ android.os.Process.killProcess(android.os.Process.myPid()) }, 300)
     }
 
     private fun start(host: String, pin: Int) {
@@ -203,6 +277,7 @@ class AudioService : Service() {
                         val c = v.coerceIn(-32768, 32767)
                         packet[i] = c.toByte(); packet[i + 1] = (c shr 8).toByte()
                     }
+                    micLevel = level(packet, 6, n)
                     s.send(DatagramPacket(packet, 6 + n, address, PORT))
                 }
             } catch (e: Exception) {
@@ -244,6 +319,7 @@ class AudioService : Service() {
                     val data = queue.poll(30, TimeUnit.MILLISECONDS)
                     if (data == null) { primed = false; gaps++; continue }
                     track.setVolume(volume / 100f)
+                    spkLevel = maxOf(spkLevel, level(data, 0, data.size))
                     track.write(data, 0, data.size)
                 }
             } finally { track.release() }
