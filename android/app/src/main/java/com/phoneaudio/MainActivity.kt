@@ -1,0 +1,204 @@
+package com.phoneaudio
+
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.media.*
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.text.InputType
+import android.view.WindowManager
+import android.widget.*
+import java.net.*
+import java.nio.ByteBuffer
+import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+private const val PORT = 50505
+private const val RATE = 48000
+private const val CHUNK = 480   // bytes: 5 ms mono 16-bit
+
+class MainActivity : Activity() {
+    @Volatile private var session = 0
+    @Volatile private var micOn = true
+    @Volatile private var spkOn = true
+    private var socket: DatagramSocket? = null
+    private var wifi: WifiManager.WifiLock? = null
+    @Volatile private var bufferMs = 40
+    @Volatile private var limitMs = 150
+    @Volatile private var volume = 100
+    @Volatile private var gain = 100
+    @Volatile private var source = 0
+    @Volatile private var drops = 0
+    @Volatile private var gaps = 0
+    @Volatile private var queued = 0
+    private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val ip = EditText(this).apply { hint = "PC IP address"; setText(prefs.getString("ip", "")) }
+        val pin = EditText(this).apply { hint = "PIN"; inputType = InputType.TYPE_CLASS_NUMBER
+            setText(prefs.getString("pin", "")) }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 120, 48, 96) }
+        fun toggle(label: String, set: (Boolean) -> Unit) = box.addView(Switch(this).apply {
+            text = label; isChecked = true
+            setOnCheckedChangeListener { _, on -> set(on) } })
+        val bars = mutableListOf<Pair<SeekBar, Int>>()
+        fun slider(key: String, label: String, lo: Int, hi: Int, def: Int, set: (Int) -> Unit) {
+            val title = TextView(this)
+            val bar = SeekBar(this)
+            fun show(v: Int) { title.text = "$label: $v"; set(v); prefs.edit().putInt(key, v).apply() }
+            bar.max = hi - lo
+            bar.progress = prefs.getInt(key, def) - lo
+            show(lo + bar.progress)
+            bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(b: SeekBar, p: Int, user: Boolean) = show(lo + p)
+                override fun onStartTrackingTouch(b: SeekBar) {}
+                override fun onStopTrackingTouch(b: SeekBar) {}
+            })
+            bars.add(bar to def - lo)
+            box.addView(title); box.addView(bar)
+        }
+        val button = Button(this).apply { text = "Connect" }
+        button.setOnClickListener {
+            val code = pin.text.toString().toIntOrNull()
+            if (socket != null) { stop(); button.text = "Connect" }
+            else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            else if (code != null && ip.text.isNotBlank()) {
+                prefs.edit().putString("ip", ip.text.toString()).putString("pin", pin.text.toString()).apply()
+                start(ip.text.toString().trim(), code); button.text = "Disconnect"
+            }
+        }
+        listOf(ip, pin, button).forEach { box.addView(it) }
+        toggle("Microphone") { micOn = it }
+        toggle("Speaker") { spkOn = it }
+        slider("buffer", "Speaker buffer (ms)", 10, 200, 40) { bufferMs = it }
+        slider("limit", "Max speaker delay (ms)", 40, 500, 150) { limitMs = it }
+        slider("volume", "Speaker volume (%)", 0, 100, 100) { volume = it }
+        slider("gain", "Mic gain (%)", 0, 300, 100) { gain = it }
+        box.addView(TextView(this).apply { text = "Mic mode" })
+        box.addView(Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                listOf("Clean", "Raw", "Call (echo cancel)"))
+            setSelection(prefs.getInt("source", 0))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: android.view.View?, i: Int, id: Long) {
+                    source = i; prefs.edit().putInt("source", i).apply() }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        })
+        box.addView(Button(this).apply { text = "Reset sliders"
+            setOnClickListener { bars.forEach { it.first.progress = it.second } } })
+        val stats = TextView(this)
+        box.addView(stats)
+        stats.post(object : Runnable {
+            override fun run() {
+                stats.text = "Buffered: $queued ms   Gaps: $gaps   Dropped: $drops"
+                stats.postDelayed(this, 500)
+            }
+        })
+        setContentView(ScrollView(this).apply { addView(box) })
+    }
+
+    private fun start(host: String, pin: Int) {
+        val s = DatagramSocket()
+        socket = s
+        val id = ++session
+        drops = 0; gaps = 0
+        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                   else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wifi = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
+            .createWifiLock(mode, "phoneaudio").apply { acquire() }
+        val queue = LinkedBlockingDeque<ByteArray>()
+        thread {   // mic -> PC; keeps sending often even when off, so Wi-Fi stays awake
+            var rec: AudioRecord? = null
+            var current = -1
+            try {
+                val address = InetAddress.getByName(host)
+                val packet = ByteArray(6 + CHUNK)
+                ByteBuffer.wrap(packet).put('P'.code.toByte()).put('A'.code.toByte()).putInt(pin)
+                while (session == id) {
+                    if (!micOn || current != source) { rec?.release(); rec = null }
+                    if (!micOn) {
+                        s.send(DatagramPacket(packet, 6, address, PORT))
+                        Thread.sleep(10)
+                        continue
+                    }
+                    val r = rec ?: run { current = source; newRecorder().also { rec = it; it.startRecording() } }
+                    val n = r.read(packet, 6, CHUNK)
+                    if (n <= 0) continue
+                    val g = gain
+                    if (g != 100) for (i in 6 until 6 + n step 2) {
+                        val v = ((packet[i].toInt() and 255) or (packet[i + 1].toInt() shl 8)) * g / 100
+                        val c = v.coerceIn(-32768, 32767)
+                        packet[i] = c.toByte(); packet[i + 1] = (c shr 8).toByte()
+                    }
+                    s.send(DatagramPacket(packet, 6 + n, address, PORT))
+                }
+            } catch (e: Exception) {
+                if (session == id) runOnUiThread { Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_LONG).show() }
+            } finally { rec?.release() }
+        }
+        thread {   // network -> queue (each packet is about 5 ms)
+            val packet = DatagramPacket(ByteArray(2048), 2048)
+            try {
+                while (session == id) {
+                    packet.length = 2048
+                    s.receive(packet)
+                    if (!spkOn) continue
+                    queue.offer(packet.data.copyOf(packet.length))
+                    if (queue.size * 5 > maxOf(limitMs, bufferMs + 20))
+                        while (queue.size * 5 > bufferMs) { queue.poll(); drops++ }
+                }
+            } catch (_: Exception) {}   // socket closed on disconnect
+        }
+        thread {   // queue -> speaker, waits for the buffer to fill before playing
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+            val min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(maxOf(min, RATE * 2 * 20 / 1000))
+                .build()
+            var primed = false
+            try {
+                track.play()
+                while (session == id) {
+                    queued = queue.size * 5
+                    if (!primed) {
+                        if (queued < bufferMs) { Thread.sleep(2); continue }
+                        primed = true
+                    }
+                    val data = queue.poll(30, TimeUnit.MILLISECONDS)
+                    if (data == null) { primed = false; gaps++; continue }
+                    track.setVolume(volume / 100f)
+                    track.write(data, 0, data.size)
+                }
+            } finally { track.release() }
+        }
+    }
+
+    // VOICE_RECOGNITION avoids call-style processing, which can distort playback
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun newRecorder(): AudioRecord {
+        val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val input = when (source) {
+            1 -> MediaRecorder.AudioSource.MIC
+            2 -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            else -> MediaRecorder.AudioSource.VOICE_RECOGNITION
+        }
+        return AudioRecord(input, RATE,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, CHUNK * 4))
+    }
+
+    private fun stop() { session++; socket?.close(); socket = null
+        wifi?.release(); wifi = null }
+
+    override fun onDestroy() { stop(); super.onDestroy() }
+}
